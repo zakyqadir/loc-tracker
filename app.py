@@ -437,6 +437,54 @@ button{width:100%;padding:10px;border:0;border-radius:8px;background:var(--accen
 """
 
 
+CHANGE_PW_PAGE = """<!DOCTYPE html><html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ganti Password</title><style>
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f6f6f7;font:14px/1.5 "Segoe UI",system-ui,sans-serif;color:#16171a}}
+.card{{background:#fff;border:1px solid #e4e4e7;border-radius:10px;padding:28px;width:min(420px,92vw);box-shadow:0 4px 14px rgba(0,0,0,.06)}}
+h1{{font-size:16px;margin:0 0 4px}} .sub{{font-size:11px;color:#6b7280;margin:0}}
+label{{display:block;font-size:11px;font-weight:600;margin:12px 0 4px}}
+input{{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px}}
+button{{width:100%;margin-top:18px;padding:11px;background:#c7141a;color:#fff;border:0;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer}}
+.err{{color:#991b1b;font-size:12px;margin-top:10px}}</style></head><body>
+<form class="card" method="post" action="__BASE__/change-password">
+<h1>Ganti Password</h1><p class="sub">Password baru: 6-64 karakter. Berlaku di semua app Matahari.</p>
+<label>Password saat ini</label><input name="current" type="password" autocomplete="current-password" required>
+<label>Password baru</label><input name="new" type="password" minlength="6" maxlength="64" autocomplete="new-password" required>
+<label>Konfirmasi password baru</label><input name="confirm" type="password" autocomplete="new-password" required>
+<p class="err">__ERR__</p>
+<button type="submit">Simpan Password Baru</button>
+</form></body></html>"""
+
+
+def sb_set_password(nik: str, new_pw: str) -> bool:
+    """FEAT-AUTH-SHA256: tulis sha256hex(new) ke core_employee_master (independen, tanpa portal)."""
+    if not SB_URL or not SB_KEY:
+        return False
+    url = f"{SB_URL}/rest/v1/core_employee_master?ID=eq." + urllib.parse.quote(str(nik).strip().upper())
+    payload = json.dumps({"Password": hashlib.sha256(new_pw.encode("utf-8")).hexdigest()}).encode()
+    req = urllib.request.Request(url, data=payload, method="PATCH", headers={
+        "apikey": SB_KEY, "Authorization": f"Bearer {SB_KEY}",
+        "Content-Type": "application/json", "Prefer": "return=minimal"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+        return True
+    except Exception:
+        return False
+
+
+def check_current_password(nik: str, cur: str) -> bool:
+    """Cocokkan password saat ini terhadap stored (plaintext warisan ATAU sha256hex)."""
+    rows = sb_get("core_employee_master", {
+        "select": "Password", "ID": f"eq.{str(nik).strip().upper()}", "limit": 1})
+    stored = str((rows or [{}])[0].get("Password") or "")
+    if not stored or not cur:
+        return False
+    d = hashlib.sha256(cur.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(stored, cur) or hmac.compare_digest(stored.lower(), d)
+
+
 def page_login(error: str = "", theme: str = "") -> str:
     err = f'<p class="err">{html.escape(error)}</p>' if error else ""
     return f"""<!DOCTYPE html><html lang="id"{f' data-theme="{theme}"' if theme else ""}><head><meta charset="utf-8">
@@ -623,6 +671,9 @@ class Handler(BaseHTTPRequestHandler):
             if not target.startswith("/") or target.startswith("//"):
                 target = f"{BASE}/"
             return self._redirect(target, self._cookie(sign_session(profile)))
+        if path == "/change-password":
+            return self._html(200, CHANGE_PW_PAGE.replace("__BASE__", BASE))
+
         if path == "/login":
             if self._user():
                 return self._redirect(f"{BASE}/")
@@ -657,13 +708,36 @@ class Handler(BaseHTTPRequestHandler):
         raw = urllib.parse.urlsplit(self.path).path
         if BASE and raw.startswith(BASE):
             raw = raw[len(BASE):] or "/"
-        if raw != "/login":
+        if raw not in ("/login", "/change-password"):
             return self._send(404, b"not found", "text/plain; charset=utf-8")
         try:
             length = min(int(self.headers.get("Content-Length") or 0), MAX_BODY)
         except ValueError:
             length = 0
         form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace") if length else "")
+
+        if raw == "/change-password":
+            cur = (form.get("current") or [""])[0]
+            nw = (form.get("new") or [""])[0].strip()
+            cf = (form.get("confirm") or [""])[0].strip()
+            nik = (form.get("nik") or [""])[0].strip()
+            err = ""
+            if len(nw) < 6 or len(nw) > 64:
+                err = "Password harus 6-64 karakter."
+            elif nw not in (cf,):
+                err = "Konfirmasi password tidak sama."
+            elif nw in ("1234",):
+                err = "Password baru tidak boleh PIN default."
+            elif not check_current_password(nik, cur):
+                err = "Password saat ini salah."
+            elif not sb_set_password(nik, nw):
+                err = "Gagal menyimpan ke cloud."
+            if err:
+                return self._html(400, CHANGE_PW_PAGE.replace("__BASE__", BASE).replace("__ERR__", err))
+            u = _user()
+            if u:
+                return self._redirect(BASE + "/", self._cookie(sign_session(dict(u, must_change=False))))
+            return self._redirect(BASE + "/login")
         nik = (form.get("nik") or [""])[0]
         pin = (form.get("pin") or [""])[0]
         try:
@@ -673,8 +747,8 @@ class Handler(BaseHTTPRequestHandler):
         if not user:
             return self._html(429 if "Terlalu banyak" in err else 401, page_login(err))
         if pin in ("1234",):
-            # FEAT-AUTH-SHA256: PIN default wajib diganti lewat Portal Hub
-            return self._redirect(PORTAL_CHANGE)
+            # FEAT-AUTH-SHA256: wajib ganti PIN default (halaman mandiri)
+            return self._redirect(BASE + "/change-password")
         return self._redirect(f"{BASE}/", self._cookie(sign_session(user)))
 
     def log_message(self, fmt: str, *args) -> None:
