@@ -734,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
                 err = "Gagal menyimpan ke cloud."
             if err:
                 return self._html(400, CHANGE_PW_PAGE.replace("__BASE__", BASE).replace("__ERR__", err))
-            u = _user()
+            u = self._user()
             if u:
                 return self._redirect(BASE + "/", self._cookie(sign_session(dict(u, must_change=False))))
             return self._redirect(BASE + "/login")
