@@ -50,3 +50,5 @@ Temuan data yang harus disebut (bukan bug app):
    — dibuang oleh filter kode 3 digit.
 4. Checkpoint basi 79 dari 81 karena scan memang jarang dalam 24 jam terakhir; ambang 24 jam ditulis di UI.
 
+
+| FEAT-006 | SSO kuki bersama mds_session: terbit login/cp non-default, bootstrap GET /login, logout sapu; modul mds_sso.py. | Done (18 Des 2026) | e2e 8195 11/11 PASS |

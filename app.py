@@ -30,6 +30,7 @@ ENV_FILE = ROOT / ".env"
 SECRET_FILE = ROOT / ".secret"
 
 COOKIE = "lt_session"
+import mds_sso as mds  # FEAT-025: kuki sesi bersama lintas subdomain
 SESSION_TTL = 8 * 3600
 MAX_FAILS = 5
 FAIL_WINDOW = 600
@@ -618,13 +619,16 @@ class Handler(BaseHTTPRequestHandler):
     def _user(self) -> dict | None:
         return verify_session(self._cookies().get(COOKIE))
 
-    def _send(self, code: int, body: bytes, ctype: str, headers: dict | None = None) -> None:
+    def _send(self, code: int, body: bytes, ctype: str,
+              headers: dict | list | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
-        for k, v in (headers or {}).items():
+        pairs = (list(headers.items()) if isinstance(headers, dict)
+                 else list(headers or []))
+        for k, v in pairs:
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
@@ -636,15 +640,46 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code: int, obj) -> None:
         self._send(code, json.dumps(obj).encode(), "application/json; charset=utf-8")
 
-    def _redirect(self, loc: str, headers: dict | None = None) -> None:
-        self._send(303, b"", "text/plain; charset=utf-8", {"Location": loc, **(headers or {})})
+    def _redirect(self, loc: str, headers: dict | list | None = None) -> None:
+        pairs = [("Location", loc)]
+        if headers:
+            pairs += list(headers.items()) if isinstance(headers, dict) else list(headers)
+        self._send(303, b"", "text/plain; charset=utf-8", pairs)
 
-    def _cookie(self, token: str | None) -> dict:
+    def _sec(self) -> bool:
+        return (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+
+    def _host(self) -> str:
+        return self.headers.get("Host") or ""
+
+    def _mds_clear(self) -> list:
+        """FEAT-025: sapu kuki bersama — jalur logout / sso-gagal (anti-loop bootstrap)."""
+        return mds.headers(clear=True, host=self._host(), secure=self._sec())
+
+    def _mds_user(self) -> dict | None:
+        """Kuki bersama -> profil segar dari master (is_active). None bila invalid."""
+        data = mds.read(self._cookies().get(mds.MDS_COOKIE))
+        if not data:
+            return None
+        try:
+            profile = profile_for_nik(str(data["nik"]))
+        except RuntimeError:
+            return None
+        if not profile:
+            return None
+        return {"nik": str(profile.get("nik") or data["nik"]),
+                "name": str(profile.get("name") or ""), "role": str(profile.get("role") or ""),
+                "store": str(profile.get("store") or "")}
+
+    def _cookie(self, token: str | None, mds_user: dict | None = None,
+                clear_mds: bool = False) -> list:
         bits = [f"{COOKIE}={token or ''}", "Path=/", "HttpOnly", "SameSite=Lax",
                 f"Max-Age={SESSION_TTL if token else 0}"]
-        if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https":
+        if self._sec():
             bits.append("Secure")
-        return {"Set-Cookie": "; ".join(bits)}
+        out = [("Set-Cookie", "; ".join(bits))]
+        out += mds.headers(user=mds_user, clear=clear_mds, host=self._host(), secure=self._sec())
+        return out
 
     def do_GET(self) -> None:  # noqa: N802
         parts = urllib.parse.urlsplit(self.path)
@@ -660,6 +695,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/sso":
             data = read_sso(one("token"))
             if not data:
+                # token handoff portal (90 dtk) basi — JANGAN sapu kuki bersama 12 jam
                 return self._redirect(f"{BASE}/login")
             try:
                 profile = profile_for_nik(str(data["nik"]))
@@ -677,9 +713,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/login":
             if self._user():
                 return self._redirect(f"{BASE}/")
+            u = self._mds_user()  # FEAT-025: login sekali, masuk semua app
+            if u:
+                return self._redirect(f"{BASE}/", self._cookie(sign_session(u), mds_user=u))
             return self._html(200, page_login())
         if path == "/logout":
-            return self._redirect(f"{BASE}/login", self._cookie(None))
+            return self._redirect(f"{BASE}/login", self._cookie(None, clear_mds=True))
         if path == "/favicon.ico":
             return self._send(204, b"", "image/x-icon")
 
@@ -736,7 +775,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._html(400, CHANGE_PW_PAGE.replace("__BASE__", BASE).replace("__ERR__", err))
             u = self._user()
             if u:
-                return self._redirect(BASE + "/", self._cookie(sign_session(dict(u, must_change=False))))
+                return self._redirect(BASE + "/", self._cookie(
+                    sign_session(dict(u, must_change=False)), mds_user=dict(u, must_change=False)))
             return self._redirect(BASE + "/login")
         nik = (form.get("nik") or [""])[0]
         pin = (form.get("pin") or [""])[0]
@@ -748,8 +788,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._html(429 if "Terlalu banyak" in err else 401, page_login(err))
         if pin in ("1234",):
             # FEAT-AUTH-SHA256: wajib ganti PIN default (halaman mandiri)
-            return self._redirect(BASE + "/change-password")
-        return self._redirect(f"{BASE}/", self._cookie(sign_session(user)))
+            # FEAT-025: PIN default tidak boleh mewarisi kuki bersama
+            return self._redirect(BASE + "/change-password", self._mds_clear())
+        return self._redirect(f"{BASE}/", self._cookie(sign_session(user), mds_user=user))
 
     def log_message(self, fmt: str, *args) -> None:
         path = urllib.parse.urlsplit(self.path).path if hasattr(self, "path") else "-"
